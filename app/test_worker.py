@@ -57,7 +57,115 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=0.0,
         help="seconds to keep running after SIGTERM before exiting",
     )
+    # --- deterministic stderr traffic for log-cursor / drain exercises -------
+    p.add_argument(
+        "--emit-lines",
+        type=int,
+        default=0,
+        help="number of numbered EMIT_LINE records to write to stderr",
+    )
+    p.add_argument(
+        "--emit-bytes",
+        type=int,
+        default=0,
+        help="exact number of deterministic EMIT_CHUNK payload bytes to write",
+    )
+    p.add_argument(
+        "--emit-chunk-bytes",
+        type=int,
+        default=256,
+        help="target size of each emitted write (pipe-drain granularity)",
+    )
+    p.add_argument(
+        "--emit-no-newline",
+        action="store_true",
+        help="write emit payload without record separators (continuous bytes)",
+    )
+    p.add_argument(
+        "--emit-delay",
+        type=float,
+        default=0.0,
+        help="seconds to sleep after each emitted chunk (streaming cursor demo)",
+    )
     return p.parse_args(argv)
+
+
+def build_log_block(
+    job_id: str,
+    instance_id: str,
+    seq: int,
+    target: int,
+    newline: bool,
+    pid: int | None = None,
+) -> bytes:
+    """Build exactly ``target`` deterministic payload bytes for one chunk.
+
+    The block carries the job/instance identity and a sequence number so a
+    cursor consumer can prove ordering and see which records survived
+    eviction.  ``newline=False`` produces a continuous, separator-free byte
+    stream (the no-newline drain case).  ``pid`` defaults to this process;
+    tests regenerating a worker's expected stream pass the worker's pid.
+    """
+    head = (
+        f"EMIT_CHUNK job={job_id} inst={instance_id} seq={seq:08d} "
+        f"pid={os.getpid() if pid is None else pid} "
+    ).encode("ascii")
+    sep = b"\n" if newline else b""
+    if len(head) + len(sep) >= target:
+        return (head + sep)[:target]
+    fill = target - len(head) - len(sep)
+    return head + b"z" * fill + sep
+
+
+def iter_log_blocks(
+    job_id: str,
+    instance_id: str,
+    total_bytes: int,
+    chunk_bytes: int,
+    newline: bool,
+    pid: int | None = None,
+) -> list[bytes]:
+    """Return the exact blocks :func:`emit_stderr_logs` would write."""
+    blocks: list[bytes] = []
+    remaining = total_bytes
+    seq = 0
+    while remaining > 0:
+        seq += 1
+        target = min(chunk_bytes, remaining)
+        block = build_log_block(job_id, instance_id, seq, target, newline, pid=pid)
+        blocks.append(block)
+        remaining -= len(block)
+    return blocks
+
+
+def emit_stderr_logs(args: argparse.Namespace) -> None:
+    """Write configured deterministic stderr traffic and flush every chunk."""
+    pid = os.getpid()
+    for i in range(args.emit_lines):
+        sys.stderr.write(
+            f"[worker pid={pid} job={args.job_id} inst={args.instance_id}] "
+            f"EMIT_LINE seq={i:06d}\n"
+        )
+        sys.stderr.flush()
+        if args.emit_delay > 0:
+            time.sleep(args.emit_delay)
+
+    remaining = args.emit_bytes
+    seq = 0
+    while remaining > 0:
+        seq += 1
+        target = min(args.emit_chunk_bytes, remaining)
+        block = build_log_block(
+            args.job_id, args.instance_id, seq, target,
+            newline=not args.emit_no_newline,
+        )
+        # Buffer API + explicit flush: even a block with no newline reaches
+        # the pipe immediately and keeps the supervisor's byte drain honest.
+        sys.stderr.buffer.write(block)
+        sys.stderr.buffer.flush()
+        remaining -= len(block)
+        if args.emit_delay > 0:
+            time.sleep(args.emit_delay)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -119,6 +227,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         sys.stderr.flush()
         time.sleep(args.startup_delay)
+
+    # Deterministic log traffic runs before the failure/listen decision so
+    # the cursor/drain paths are exercised both by log-only exits and by
+    # workers that subsequently become ready HTTP services.
+    emit_stderr_logs(args)
 
     if args.fail_before_listen:
         sys.stderr.write(

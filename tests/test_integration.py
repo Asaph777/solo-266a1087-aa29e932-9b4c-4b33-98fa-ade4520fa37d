@@ -391,11 +391,412 @@ def inproc_suite() -> None:
     asyncio.run(scenario())
 
 
+# --------------------------------------------- byte-cursor log HTTP suite
+def log_page(base: str, job_id: str, instance_id: str, cursor: int,
+             limit: int | None = None) -> dict[str, Any]:
+    url = f"{base}/jobs/{job_id}/instances/{instance_id}/logs?cursor={cursor}"
+    if limit is not None:
+        url += f"&limit={limit}"
+    return http("GET", url)
+
+
+def log_http_suite(base: str) -> None:
+    """HTTP-level cursor API: incremental pages, lost ranges, aliases, 4xx,
+    and instance-log persistence across retry and release."""
+    print("\n--- HTTP byte-cursor log suite ---")
+    cfg = http("GET", f"{base}/logs/config")
+    check("logs config exposes shared total budget",
+          isinstance(cfg.get("total_max_bytes"), int) and cfg["total_max_bytes"] > 0,
+          str(cfg))
+    check("logs config exposes read max",
+          isinstance(cfg.get("read_max_bytes"), int) and cfg["read_max_bytes"] > 0)
+
+    # ---- paced log-only failing worker: watch cursors advance to ended ------
+    j = http("POST", f"{base}/jobs/allocate")
+    jid = j["job_id"]
+    started = http("POST", f"{base}/jobs/{jid}/start", {
+        "fail_before_listen": True,
+        "wait": False,
+        "emit_bytes": 1200,
+        "emit_chunk_bytes": 200,
+        "emit_delay": 0.15,
+    })
+    iid = started["instance_id"]
+    check("log streaming start returned an instance id", bool(iid), str(started))
+
+    cur = 0
+    pages = 0
+    next_cursors: list[int] = []
+    seen_not_ended = False
+    marker_text = ""
+    final_page: dict[str, Any] | None = None
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline and pages < 200:
+        page = log_page(base, jid, iid, cur)
+        pages += 1
+        next_cursors.append(page["next_cursor"])
+        marker_text += page["content"]
+        if not page["ended"]:
+            seen_not_ended = True
+        if page["ended"] and page["next_cursor"] == page["retained_to"]:
+            final_page = page
+            break
+        cur = page["next_cursor"]
+        time.sleep(0.2)
+
+    check("streaming poll observed in-progress (ended=false)", seen_not_ended)
+    check("cursor advanced across multiple pages/polls",
+          len(set(next_cursors)) >= 2 and max(next_cursors) > 0,
+          str(next_cursors))
+    check("stream reached ended final page with exit code 2",
+          final_page is not None and final_page["ended"] and final_page["exit_code"] == 2,
+          str(final_page))
+    for seq in range(1, 7):
+        check(f"emitted chunk marker seq={seq:08d} reachable via cursors",
+              f"seq={seq:08d}" in marker_text)
+    check("all six identity tags present in streamed text",
+          marker_text.count(f"inst={iid}") >= 6,
+          f"count={marker_text.count(f'inst={iid}')}")
+
+    jobd = http("GET", f"{base}/jobs/{jid}")
+    check("job detail carries current-instance log summary",
+          jobd.get("log", {}).get("instance_id") == iid and jobd["log"]["ended"],
+          str(jobd.get("log")))
+    check("job detail worker_stderr_tail is a list with this instance's lines",
+          isinstance(jobd.get("worker_stderr_tail"), list)
+          and any(iid in line for line in jobd["worker_stderr_tail"]),
+          str(jobd.get("worker_stderr_tail")))
+
+    # ---- route aliases and error mapping ----------------------------------
+    alias = http("GET", f"{base}/jobs/{jid}/logs?instance_id={iid}&cursor=0")
+    check("job-log alias with instance_id returns same page shape",
+          alias["instance_id"] == iid and "next_cursor" in alias and "lost" in alias,
+          str(alias)[:200])
+    default_logs = http("GET", f"{base}/jobs/{jid}/logs?cursor=0")
+    check("job-log alias defaults to current instance",
+          default_logs["instance_id"] == iid)
+
+    try:
+        log_page(base, jid, "deadbeefdead", 0)
+        check("unknown instance logs -> 404", False)
+    except HttpError as exc:
+        check("unknown instance logs -> 404", exc.status == 404, str(exc))
+    try:
+        http("GET", f"{base}/jobs/nope-{uuid.uuid4().hex[:8]}/logs?cursor=0")
+        check("unknown job logs -> 404", False)
+    except HttpError as exc:
+        check("unknown job logs -> 404", exc.status == 404, str(exc))
+    try:
+        log_page(base, jid, iid, -5)
+        check("negative cursor -> 400", False)
+    except HttpError as exc:
+        check("negative cursor -> 400", exc.status == 400, str(exc))
+
+    # ---- retry on same job: old instance logs stay queryable ---------------
+    retry = http("POST", f"{base}/jobs/{jid}/start",
+                 {"wait": True, "wait_timeout": 15})
+    new_iid = retry["instance_id"]
+    check("retry created a new instance id", new_iid != iid, f"{iid} vs {new_iid}")
+
+    old_page = log_page(base, jid, iid, 0)
+    check("OLD instance logs still queryable after retry",
+          old_page["ended"] and "EMIT_CHUNK" in old_page["content"],
+          f"ended={old_page['ended']}")
+    jobd2 = http("GET", f"{base}/jobs/{jid}")
+    tail2 = jobd2.get("worker_stderr_tail", [])
+    check("job tail field now belongs to the CURRENT (new) instance only",
+          jobd2["instance_id"] == new_iid
+          and any("WORKER_LISTENING" in line and new_iid in line for line in tail2)
+          and not any(iid in line for line in tail2),
+          str(tail2)[:300])
+
+    # ---- release: original instance still queryable afterwards -------------
+    rel = http("POST", f"{base}/jobs/{jid}/release", timeout=20)
+    check("log-persistence job released", rel["state"] == "RELEASED", str(rel["state"]))
+    old_after = log_page(base, jid, iid, 0)
+    check("ORIGINAL instance logs still queryable after release",
+          old_after["ended"] and old_after["instance_id"] == iid,
+          str(old_after)[:200])
+    new_after: dict[str, Any] | None = None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        new_after = log_page(base, jid, new_iid, 0)
+        if new_after["ended"]:
+            break
+        time.sleep(0.1)
+    check("current instance log marked ended after release drain",
+          new_after is not None and new_after["ended"], str(new_after)[:200])
+    jobd3 = http("GET", f"{base}/jobs/{jid}")
+    check("released job tail still exposes current retained content",
+          any(new_iid in line for line in jobd3.get("worker_stderr_tail", [])),
+          str(jobd3.get("worker_stderr_tail"))[:300])
+
+    # ---- no-newline continuous write reaches READY and is cursor-readable --
+    j2 = http("POST", f"{base}/jobs/allocate")
+    j2id = j2["job_id"]
+    t0 = time.monotonic()
+    ready2 = http("POST", f"{base}/jobs/{j2id}/start", {
+        "wait": True, "wait_timeout": 20,
+        "emit_bytes": 4096, "emit_chunk_bytes": 1024, "emit_no_newline": True,
+    })
+    check("no-newline burst worker reaches READY promptly",
+          ready2["state"] == "READY" and time.monotonic() - t0 < 12,
+          f"state={ready2['state']}")
+    pnl = log_page(base, j2id, ready2["instance_id"], 0)
+    check("no-newline bytes readable via cursor (>= emitted payload)",
+          pnl["next_cursor"] >= 4096 and "EMIT_CHUNK" in pnl["content"],
+          f"next={pnl['next_cursor']} bytes={pnl['content_bytes']}")
+    rel2 = http("POST", f"{base}/jobs/{j2id}/release", timeout=20)
+    check("no-newline job released (port return not blocked by logging)",
+          rel2["state"] == "RELEASED")
+
+
+# --------------------------------------------- in-process log store + manager
+def log_store_unit_suite() -> None:
+    print("\n--- in-process LogStore cursor/eviction unit suite ---")
+    sys.path.insert(0, ROOT)
+    from app.log_store import BadCursor, InstanceLogNotFound, LogStore
+
+    # paging + exact reassembly
+    s = LogStore(total_max_bytes=10_000, read_max_bytes=7)
+    s.register("j", "i")
+    s.append("j", "i", b"abcdefghij" * 3)
+    cur, got, pages = 0, bytearray(), 0
+    while True:
+        p = s.read("j", "i", cur)
+        got.extend(p.content)
+        pages += 1
+        if p.next_cursor == p.end_offset:
+            break
+        cur = p.next_cursor
+    check("store: paged reassembly exact", bytes(got) == b"abcdefghij" * 3 and pages == 5,
+          f"pages={pages}")
+
+    # cross-instance byte-exact FIFO eviction with a tiny shared cap
+    cap = 6144
+    s2 = LogStore(total_max_bytes=cap, read_max_bytes=65536)
+    for k in ("A", "B", "C"):
+        s2.register("j", k)
+        data = f"MARK{k} ".encode("ascii") + b"z" * 4090
+        for off in range(0, len(data), 512):
+            s2.append("j", k, data[off:off + 512])
+    st = s2.stats()
+    check("store: shared cap accounting exact", st["total_retained_bytes"] == cap, str(st))
+    pa, pb, pc = s2.read("j", "A", 0), s2.read("j", "B", 0), s2.read("j", "C", 0)
+    check("store: earliest instance fully evicted with lost range",
+          pa.base_offset == pa.end_offset == 4096 and pa.content == b""
+          and pa.lost_start == 0 and pa.lost_end == 4096,
+          f"base={pa.base_offset} end={pa.end_offset} lost={pa.lost_start},{pa.lost_end}")
+    check("store: middle instance loses exact prefix, keeps suffix",
+          pb.lost_start == 0 and pb.lost_end == 2048
+          and len(pb.content) == 2048 and pb.content == b"z" * 2048,
+          f"lost={pb.lost_end} len={len(pb.content)}")
+    check("store: newest instance fully retained",
+          pc.lost_start is None and pc.content.startswith(b"MARKC ") and len(pc.content) == 4096)
+    stale = s2.read("j", "B", 5)
+    check("store: lagging cursor inside gap resumes at retained position",
+          stale.lost_start == 5 and stale.lost_end == 2048 and stale.content == pb.content
+          and stale.next_cursor == pb.next_cursor,
+          f"lost={stale.lost_start},{stale.lost_end}")
+    try:
+        s2.read("j", "B", 999999)
+        check("store: cursor beyond end rejected", False)
+    except BadCursor:
+        check("store: cursor beyond end rejected", True)
+    try:
+        s2.read("ghost", "x", 0)
+        check("store: unknown instance rejected", False)
+    except InstanceLogNotFound:
+        check("store: unknown instance rejected", True)
+    s2.finish("j", "C", 2)
+    check("store: finish records ended/exit code", s2.read("j", "C", 0).ended
+          and s2.read("j", "C", 0).exit_code == 2)
+
+    # tail is byte-window bounded even for one enormous no-newline line
+    s3 = LogStore(total_max_bytes=100_000, tail_lines=20, tail_window_bytes=4096)
+    s3.register("j", "i")
+    s3.append("j", "i", b"head\n" + b"N" * 50_000 + b"\nfinal\n")
+    tail = s3.tail_lines("j", "i")
+    check("store: tail keeps newest line and caps line size",
+          tail and tail[-1] == "final" and len(tail) <= 20
+          and all(len(ln) <= 4096 for ln in tail), str([len(x) for x in tail]))
+
+
+def log_inproc_suite() -> None:
+    """Real worker processes + JobManager/LogStore: exact drain, eviction at
+    manager level, and log persistence across retry and release."""
+    print("\n--- in-process manager log-cursor / drain suite ---")
+    sys.path.insert(0, ROOT)
+    from app.config import Settings
+    from app.manager import JobManager, JobState, StartSpec
+    from app.port_pool import PortPool
+    from app.test_worker import iter_log_blocks
+
+    def free_port() -> int:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    async def read_all(mgr: JobManager, jid: str, iid: str) -> tuple[bytes, Any]:
+        """Page from cursor 0 until the instance is ended and fully read."""
+        cur = 0
+        chunks: list[bytes] = []
+        last = None
+        for _ in range(10_000):
+            page = mgr.read_logs(jid, iid, cur)
+            last = page
+            chunks.append(page.content)
+            if page.ended and page.next_cursor == page.end_offset:
+                break
+            cur = page.next_cursor
+            await asyncio.sleep(0.01)
+        return b"".join(chunks), last
+
+    async def scenario() -> None:
+        p1, p2, p3, p4 = (free_port() for _ in range(4))
+        p5, p6 = free_port(), free_port()
+        settings = Settings(
+            bind_host="127.0.0.1", ports=(p1, p2, p3, p4),
+            poll_interval=0.05, health_timeout=0.5, startup_timeout=15,
+            release_timeout=5, sigterm_grace=1.5,
+            log_total_max_bytes=4 * 1024 * 1024,
+            log_read_max_bytes=4096, log_tail_lines=20, log_drain_timeout=3.0,
+        )
+        pool = PortPool(settings.bind_host, list(settings.ports),
+                        settings.release_timeout)
+        pool.bind_all()
+        mgr = JobManager(pool, settings)
+        try:
+            # ---- L1: paced log-only exit; exact byte capture via cursors ----
+            j = await mgr.allocate()
+            jid = j.job_id
+            await mgr.start(jid, StartSpec(
+                fail_before_listen=True, emit_bytes=10_000,
+                emit_chunk_bytes=377, emit_delay=0.02,
+            ))
+            j = await mgr.wait_for_state(
+                jid, {JobState.FAILED, JobState.READY}, 20)
+            check("inproc-log: paced failing worker reaches FAILED",
+                  j.state is JobState.FAILED, str(j.error))
+            stream, last = await read_all(mgr, jid, j.instance_id)
+            expected_emit = b"".join(iter_log_blocks(
+                jid, j.instance_id, 10_000, 377, newline=True, pid=j.pid))
+            check("inproc-log: every emitted byte captured in cursor order",
+                  stream[:10_000] == expected_emit,
+                  f"stream_len={len(stream)} expected={len(expected_emit)}")
+            check("inproc-log: post-exit drain captured failure marker and end",
+                  b"forced failure before listen" in stream
+                  and last is not None and last.ended and last.exit_code == 2
+                  and last.next_cursor == last.end_offset,
+                  f"last={last}")
+
+            # ---- L2: retry + release keep the ORIGINAL instance queryable --
+            old_iid = j.instance_id
+            await mgr.start(jid, StartSpec())
+            j = await mgr.wait_for_state(jid, {JobState.READY}, 15)
+            new_iid = j.instance_id
+            check("inproc-log: retry mints a new instance", new_iid != old_iid)
+            old_stream, old_last = await read_all(mgr, jid, old_iid)
+            check("inproc-log: old instance log intact after retry",
+                  old_last is not None and old_last.ended
+                  and b"EMIT_CHUNK" in old_stream and b"forced failure" in old_stream)
+            view = mgr.public(j)
+            tail = "\n".join(view["worker_stderr_tail"])
+            check("inproc-log: job tail/summary track the current instance",
+                  view["log"]["instance_id"] == new_iid
+                  and f"instance_id={new_iid}" in tail
+                  and f"instance_id={old_iid}" not in tail,
+                  str(view.get("worker_stderr_tail"))[:300])
+
+            j = await mgr.release(jid)
+            check("inproc-log: retry job released", j.state is JobState.RELEASED)
+            old_after, old_last2 = await read_all(mgr, jid, old_iid)
+            check("inproc-log: original instance queryable after release",
+                  old_last2 is not None and old_last2.ended and b"EMIT_CHUNK" in old_after)
+            new_after_page = mgr.read_logs(jid, new_iid, 0)
+            check("inproc-log: current instance ended after release drain",
+                  new_after_page.ended, f"ended={new_after_page.ended}")
+            view_rel = mgr.public(j)
+            check("inproc-log: released job tail is current instance retained content",
+                  any(new_iid in ln for ln in view_rel["worker_stderr_tail"]),
+                  str(view_rel["worker_stderr_tail"])[:300])
+
+            # ---- L3: 200KB no-newline burst under pipe backpressure --------
+            j2 = await mgr.allocate()
+            j2id = j2.job_id
+            t0 = time.monotonic()
+            await mgr.start(j2id, StartSpec(
+                emit_bytes=200_000, emit_no_newline=True, emit_chunk_bytes=4096))
+            j2 = await mgr.wait_for_state(
+                j2id, {JobState.READY, JobState.FAILED}, 25)
+            ready_dt = time.monotonic() - t0
+            check("inproc-log: huge no-newline burst does not block READY",
+                  j2.state is JobState.READY and ready_dt < 15,
+                  f"state={j2.state} dt={ready_dt:.2f} err={j2.error}")
+            big_stream, big_last = await read_all(mgr, j2id, j2.instance_id)
+            expected_big = b"".join(iter_log_blocks(
+                j2id, j2.instance_id, 200_000, 4096, newline=False, pid=j2.pid))
+            check("inproc-log: all 200000 no-newline bytes drained exactly",
+                  big_stream[:200_000] == expected_big
+                  and big_last is not None and big_last.end_offset >= 200_000,
+                  f"got={len(big_stream)} end={big_last.end_offset if big_last else None}")
+            t_rel = time.monotonic()
+            j2 = await mgr.release(j2id)
+            check("inproc-log: release returns promptly after heavy logging",
+                  j2.state is JobState.RELEASED and time.monotonic() - t_rel < 10,
+                  f"dt={time.monotonic() - t_rel:.2f}")
+
+            # ---- L4: tiny shared cap at manager level evicts across jobs ---
+            small_pool = PortPool(
+                settings.bind_host, [p5, p6], settings.release_timeout)
+            small = JobManager(
+                small_pool,
+                Settings(
+                    bind_host="127.0.0.1", ports=(p5, p6),
+                    poll_interval=0.05, health_timeout=0.5, startup_timeout=10,
+                    release_timeout=5, sigterm_grace=1.5,
+                    log_total_max_bytes=2048, log_read_max_bytes=1024,
+                ),
+            )
+            small_pool.bind_all()
+            try:
+                jobs = []
+                for tag in ("E1", "E2"):
+                    jj = await small.allocate()
+                    await small.start(jj.job_id, StartSpec(
+                        fail_before_listen=True, emit_bytes=1500,
+                        emit_chunk_bytes=256, emit_delay=0.0))
+                    jj = await small.wait_for_state(
+                        jj.job_id, {JobState.FAILED}, 15)
+                    jobs.append((jj.job_id, jj.instance_id))
+                stats = small.logs.stats()
+                check("inproc-log: tiny cap shared across instances",
+                      stats["total_retained_bytes"] <= 2048, str(stats))
+                p_e1 = small.read_logs(*jobs[0], 0)
+                p_e2 = small.read_logs(*jobs[1], 0)
+                check("inproc-log: earliest instance loses bytes under shared cap",
+                      p_e1.lost_bytes > 0 or p_e1.base_offset > 0,
+                      f"e1 base={p_e1.base_offset} lost={p_e1.lost_bytes}")
+                check("inproc-log: newest instance still readable",
+                      p_e2.next_cursor > 0 and p_e2.ended)
+                for jid2, _iid in jobs:
+                    await small.release(jid2)
+            finally:
+                await small.aclose()
+                await small_pool.aclose()
+        finally:
+            await mgr.aclose()
+            await pool.aclose()
+
+    asyncio.run(scenario())
+
+
 # ------------------------------------------------------------------- launcher
 def main() -> int:
     base = os.getenv("BASE_URL")
     if base:
         http_suite(base.rstrip("/"))
+        log_http_suite(base.rstrip("/"))
     else:
         # spawn a local uvicorn on an ephemeral port with a 3-port band
         def free_port() -> int:
@@ -444,7 +845,10 @@ def main() -> int:
             else:
                 raise AssertionError("server did not start in time")
             http_suite(base)
+            log_http_suite(base)
             inproc_suite()
+            log_store_unit_suite()
+            log_inproc_suite()
         finally:
             proc.terminate()
             try:

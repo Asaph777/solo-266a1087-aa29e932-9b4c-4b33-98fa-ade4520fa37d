@@ -16,6 +16,16 @@ def _float(name: str, default: float) -> float:
     return float(raw)
 
 
+def _int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    value = int(raw)
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
 def parse_port_range(spec: str) -> list[int]:
     """Parse ``19000-19003`` or ``19000,19002,19005`` into a port list."""
     ports: list[int] = []
@@ -49,6 +59,16 @@ class Settings:
     startup_timeout: float
     release_timeout: float
     sigterm_grace: float
+    # Shared byte budget for ALL worker instance logs (FIFO eviction of the
+    # earliest collected bytes once the total exceeds it).
+    log_total_max_bytes: int = 256 * 1024
+    # Maximum raw bytes returned by one cursor read (CI may pass a smaller limit).
+    log_read_max_bytes: int = 64 * 1024
+    # Number of newest non-empty lines embedded in GET /jobs/{id}.
+    log_tail_lines: int = 20
+    # Bounded wait for the log collector to drain the pipe after process exit
+    # during release; a timeout never cancels the collector.
+    log_drain_timeout: float = 2.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -63,6 +83,10 @@ class Settings:
             startup_timeout=_float("STARTUP_TIMEOUT", 30.0),
             release_timeout=_float("RELEASE_TIMEOUT", 10.0),
             sigterm_grace=_float("RELEASE_SIGTERM_GRACE", 1.5),
+            log_total_max_bytes=_int("LOG_TOTAL_MAX_BYTES", 256 * 1024),
+            log_read_max_bytes=_int("LOG_READ_MAX_BYTES", 64 * 1024),
+            log_tail_lines=_int("LOG_TAIL_LINES", 20),
+            log_drain_timeout=_float("LOG_DRAIN_TIMEOUT", 2.0),
         )
 
 

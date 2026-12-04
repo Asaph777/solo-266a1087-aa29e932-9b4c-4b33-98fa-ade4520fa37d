@@ -20,6 +20,14 @@ services:
       STARTUP_TIMEOUT: "30"
       RELEASE_TIMEOUT: "10"
       RELEASE_SIGTERM_GRACE: "1.5"
+      # Shared byte budget for EVERY worker instance's cursor logs. The value
+      # below is tuned so `scripts/log-cursor-demo.sh` visibly demonstrates
+      # cross-instance FIFO eviction; raise it (e.g. 262144) for a long-lived
+      # CI deployment, or override with `LOG_TOTAL_MAX_BYTES=...` at runtime.
+      LOG_TOTAL_MAX_BYTES: "6144"
+      LOG_READ_MAX_BYTES: "65536"
+      LOG_TAIL_LINES: "20"
+      LOG_DRAIN_TIMEOUT: "2.0"
     restart: "no"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]

@@ -29,6 +29,7 @@ from typing import Optional
 
 from .config import Settings
 from .http_client import HealthCheckError, get_json
+from .log_store import LogPage, LogStore, READ_CHUNK_SIZE
 from .port_pool import PortPool
 
 WORKER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_worker.py")
@@ -66,6 +67,12 @@ class StartSpec:
     ignore_sigterm: bool = False
     sigterm_grace: float = 0.0
     no_reuseaddr: bool = False
+    # Deterministic stderr traffic for log-cursor/drain demonstrations.
+    emit_lines: int = 0
+    emit_bytes: int = 0
+    emit_chunk_bytes: int = 256
+    emit_no_newline: bool = False
+    emit_delay: float = 0.0
 
 
 @dataclass
@@ -81,11 +88,15 @@ class Job:
     # Supervision bookkeeping — only touched inside the manager.
     proc: Optional[asyncio.subprocess.Process] = None
     supervisor_task: Optional[asyncio.Task[None]] = None
-    exit_task: Optional[asyncio.Task[None]] = None
+    #: Independent stderr chunk collector; never cancelled by release so the
+    #: pipe is fully drained and the instance log is marked ended after exit.
+    log_task: Optional[asyncio.Task[None]] = None
     changed: asyncio.Event = field(default_factory=asyncio.Event)
-    stderr_tail: list[str] = field(default_factory=list)
 
     def public(self) -> dict[str, object]:
+        # NOTE: worker_stderr_tail / log summary are added by
+        # JobManager.public() from the shared byte-cursor LogStore so the tail
+        # always reflects exactly the current instance's retained bytes.
         return {
             "job_id": self.job_id,
             "port": self.port,
@@ -94,7 +105,6 @@ class Job:
             "pid": self.pid,
             "error": self.error,
             "health": self.health,
-            "worker_stderr_tail": list(self.stderr_tail[-20:]),
         }
 
 
@@ -103,6 +113,44 @@ class JobManager:
         self._pool = pool
         self._settings = settings
         self._jobs: dict[str, Job] = {}
+        # One shared budget across every job/instance; instance records live
+        # for the whole process lifetime (only their bytes are evicted).
+        self._logs = LogStore(
+            total_max_bytes=settings.log_total_max_bytes,
+            read_max_bytes=settings.log_read_max_bytes,
+            tail_lines=settings.log_tail_lines,
+            tail_window_bytes=settings.log_read_max_bytes,
+        )
+
+    @property
+    def logs(self) -> LogStore:
+        return self._logs
+
+    def public(self, job: Job) -> dict[str, object]:
+        """Serialize a job with the current instance's retained log tail."""
+        view = job.public()
+        if job.instance_id is not None:
+            view["worker_stderr_tail"] = self._logs.tail_lines(
+                job.job_id, job.instance_id
+            )
+            summary = self._logs.summary(job.job_id, job.instance_id)
+            if summary is not None:
+                view["log"] = summary
+        else:
+            view["worker_stderr_tail"] = []
+        return view
+
+    def read_logs(
+        self,
+        job_id: str,
+        instance_id: str,
+        cursor: int = 0,
+        limit: Optional[int] = None,
+    ) -> LogPage:
+        # Validate the job first so unknown jobs still surface as 404 even
+        # when an instance id is supplied.
+        self._get(job_id)
+        return self._logs.read(job_id, instance_id, cursor=cursor, limit=limit)
 
     # ------------------------------------------------------------ allocation
     async def allocate(self) -> Job:
@@ -121,8 +169,15 @@ class JobManager:
                 f"{'/'.join(s.value for s in _STARTABLE)}"
             )
 
-        # Cancel any supervision left from a previous failed attempt.
+        # Cancel any supervision left from a previous failed attempt. The
+        # previous instance's log collector is left alone (it belongs to the
+        # old instance id and drains to EOF on its own).
         await self._cancel_supervision(job)
+        if job.log_task is not None and not job.log_task.done():
+            # Defensive: a retry should only happen from FAILED where the old
+            # process is dead and its collector has reached EOF. Bound the
+            # wait but never cancel it here.
+            await self._await_log_task(job, timeout=2.0)
 
         instance_id = uuid.uuid4().hex[:12]
         argv = [
@@ -144,11 +199,20 @@ class JobManager:
             ("--fail-before-listen", spec.fail_before_listen),
             ("--ignore-sigterm", spec.ignore_sigterm),
             ("--no-reuseaddr", spec.no_reuseaddr),
+            ("--emit-no-newline", spec.emit_no_newline),
         ):
             if enabled:
                 argv.append(flag)
         if spec.sigterm_grace > 0:
             argv.extend(["--sigterm-grace", str(spec.sigterm_grace)])
+        if spec.emit_lines:
+            argv.extend(["--emit-lines", str(spec.emit_lines)])
+        if spec.emit_bytes:
+            argv.extend(["--emit-bytes", str(spec.emit_bytes)])
+        if spec.emit_chunk_bytes:
+            argv.extend(["--emit-chunk-bytes", str(spec.emit_chunk_bytes)])
+        if spec.emit_delay > 0:
+            argv.extend(["--emit-delay", str(spec.emit_delay)])
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -159,6 +223,10 @@ class JobManager:
             )
         except OSError as exc:
             raise WorkerStartError(f"could not spawn worker: {exc}") from exc
+
+        # The stream record exists before the first byte can arrive; old
+        # instance records remain queryable until evicted by the shared cap.
+        self._logs.register(job.job_id, instance_id)
 
         job.instance_id = instance_id
         job.pid = proc.pid
@@ -173,7 +241,12 @@ class JobManager:
             flush=True,
         )
 
-        job.exit_task = asyncio.create_task(self._watch_exit(job))
+        # The drain task is deliberately independent of supervision and of
+        # release: CI log reads never touch the pipe, so slow consumers can
+        # neither back-pressure the worker nor delay readiness/port return.
+        job.log_task = asyncio.create_task(
+            self._drain_logs(job.job_id, instance_id, proc)
+        )
         job.supervisor_task = asyncio.create_task(self._supervise(job))
         return job
 
@@ -244,26 +317,47 @@ class JobManager:
             # hit the state guard when it returns, so late replies cannot win.
             raise
 
-    async def _watch_exit(self, job: Job) -> None:
-        """Drain worker stderr (kept as a diagnostic tail) until it exits.
+    async def _drain_logs(
+        self, job_id: str, instance_id: str, proc: asyncio.subprocess.Process
+    ) -> None:
+        """Continuously drain the worker stderr pipe into the shared store.
 
-        State transitions are owned solely by :meth:`_supervise`, which
-        observes ``proc.returncode`` on its next poll; this coroutine never
-        mutates job state itself.
+        Uses fixed-size chunk reads instead of ``readline()``: a worker that
+        writes a long run of bytes without any newline still produces pages
+        and can never wedge the pipe.  The loop only ends on EOF (``b""``),
+        which is delivered *after* all buffered pipe bytes have been returned
+        by earlier reads; only then do we ``proc.wait()`` and mark the
+        instance log ended.  This coroutine never mutates job state — state
+        transitions stay owned by :meth:`_supervise`.
         """
-        proc = job.proc
-        if proc is None or proc.stderr is None:
-            return
-        tail = job.stderr_tail
-        while True:
-            line = await proc.stderr.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", "replace").rstrip()
-            if text:
-                tail.append(text)
-                del tail[:-20]
-        await proc.wait()
+        reader = proc.stderr
+        try:
+            if reader is None:
+                self._logs.finish(job_id, instance_id, proc.returncode)
+                return
+            while True:
+                chunk = await reader.read(READ_CHUNK_SIZE)
+                if not chunk:
+                    break
+                self._logs.append(job_id, instance_id, chunk)
+            # EOF: every remaining pipe byte has been appended above.
+            await proc.wait()
+            self._logs.finish(job_id, instance_id, proc.returncode)
+        except asyncio.CancelledError:
+            # Only manager shutdown cancels collectors.  Release deliberately
+            # does not; re-raise after best-effort marking.
+            try:
+                self._logs.finish(job_id, instance_id, proc.returncode)
+            except Exception:  # pragma: no cover - defensive
+                pass
+            raise
+        except Exception as exc:  # pragma: no cover - diagnostics path
+            print(
+                f"[manager] log drain failed for job {job_id} "
+                f"instance {instance_id}: {exc}",
+                flush=True,
+            )
+            self._logs.finish(job_id, instance_id, proc.returncode)
 
     def _mark_failed(self, job: Job, reason: str) -> None:
         job.error = reason
@@ -291,6 +385,11 @@ class JobManager:
 
         await self._cancel_supervision(job)
         await self._stop_process(job)
+        # Give the independent collector a bounded moment to read the pipe's
+        # remaining bytes and mark the instance log ended. This is in-memory
+        # work; the bound only guards against a pathological stuck reader and
+        # never cancels the collector, so port return is never held hostage.
+        await self._await_log_task(job)
         await self._pool.rebind_and_return(job.port)
 
         job.state = JobState.RELEASED
@@ -327,15 +426,44 @@ class JobManager:
         # the child has been reaped; no manual close() exists on StreamReader.
 
     async def _cancel_supervision(self, job: Job) -> None:
-        for attr in ("supervisor_task", "exit_task"):
-            task = getattr(job, attr)
-            if task and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            setattr(job, attr, None)
+        task = job.supervisor_task
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        job.supervisor_task = None
+
+    async def _await_log_task(self, job: Job, timeout: Optional[float] = None) -> None:
+        """Wait briefly for the stderr collector to reach EOF and finish.
+
+        The task is never cancelled here: draining the pipe must complete so
+        the post-exit bytes and the ``ended`` marker are recorded.
+        """
+        task = job.log_task
+        if task is None or task.done():
+            return
+        bound = self._settings.log_drain_timeout if timeout is None else timeout
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=bound)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            # Still draining in the background; it will finish on EOF and the
+            # logs endpoint keeps serving the bytes collected so far.
+            pass
+
+    async def aclose(self) -> None:
+        """Cancel all remaining supervision/log tasks at process shutdown."""
+        for job in list(self._jobs.values()):
+            for attr in ("supervisor_task", "log_task"):
+                task = getattr(job, attr, None)
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except (asyncio.CancelledError, Exception):  # pragma: no cover
+                        pass
+                setattr(job, attr, None)
 
     # ----------------------------------------------------------------- queries
     def _get(self, job_id: str) -> Job:
@@ -366,4 +494,4 @@ class JobManager:
         return job
 
     def list_jobs(self) -> list[dict[str, object]]:
-        return [j.public() for j in self._jobs.values()]
+        return [self.public(j) for j in self._jobs.values()]
